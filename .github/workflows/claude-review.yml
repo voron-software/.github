@@ -41,6 +41,7 @@ jobs:
           persist-credentials: false
 
       - name: Claude review
+        id: claude
         # A required workflow blocks merging when it fails; an API outage or an exhausted usage limit
         # must not block the org, so a failed review leaves the run green.
         continue-on-error: true
@@ -54,7 +55,6 @@ jobs:
           # ruleset-run workflow in every private repo, so there is no per-repo environment for it
           # to live in.
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }} # zizmor: ignore[secrets-outside-env]
-          use_sticky_comment: true
           prompt: |
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ github.event.pull_request.number }}
@@ -64,9 +64,60 @@ jobs:
             as needed to confirm each finding. Report only findings you have verified; skip style
             nits and anything a linter or formatter would catch.
 
-            Post each finding as an inline comment on the line it concerns. Finish with one short
-            summary comment; if there are no findings, say so in one line.
+            Return the review as your structured output; do not post anything to GitHub yourself.
+            The workflow submits it as a single review of type Comment. Never approve the pull
+            request or request changes, and do not word the summary as either.
+
+            - `summary`: the review body, a few sentences at most. Always required: if there are no
+              findings, say so in one line.
+            - `findings`: one entry per finding, or an empty list. `path` and `line` must be a line
+              shown in the pull request's diff: `side` RIGHT with the new file's line number for
+              added and context lines, LEFT with the old file's line number for deleted lines.
+          # The action defaults to auto mode, where a command outside the allow rules can still run;
+          # "default" makes them a strict list. The deny rules also hold in a repository whose own
+          # .claude/settings.json allows gh. Allowing `gh pr review --comment:*` instead would not
+          # rule out approvals: gh accepts a later `--comment=false --approve`.
           claude_args: |
             --model claude-opus-5-6
             --max-turns 40
-            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"
+            --permission-mode default
+            --allowedTools "Bash(gh pr diff:*),Bash(gh pr view:*)"
+            --disallowedTools "Bash(gh pr review:*),Bash(gh pr comment:*),Bash(gh api:*)"
+            --json-schema '{"type":"object","additionalProperties":false,"required":["summary","findings"],"properties":{"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["path","line","side","body"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"side":{"type":"string","enum":["RIGHT","LEFT"]},"body":{"type":"string"}}}}}}'
+
+      - name: Submit review
+        # Empty when Claude failed or was skipped: there is nothing to submit.
+        if: steps.claude.outputs.structured_output != ''
+        # As above: failing to post must not block merging.
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          # The action revokes its Claude App token when it ends, so the review is posted by
+          # github-actions[bot].
+          GH_TOKEN: ${{ github.token }}
+          REVIEW: ${{ steps.claude.outputs.structured_output }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # The event is a constant here, not Claude's choice, so no review can approve or
+          # request changes.
+          submit() {
+            jq -n --argjson review "$REVIEW" --arg sha "$HEAD_SHA" --argjson inline "$1" '
+              {commit_id: $sha, event: "COMMENT"} +
+              if $inline then
+                {body: $review.summary, comments: $review.findings}
+              else
+                {body: ([$review.summary] + [$review.findings[] | "**`\(.path):\(.line)`** \(.body)"] | join("\n\n"))}
+              end' |
+              gh api --silent "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" --input - 2>&1
+          }
+
+          if error=$(submit true); then
+            exit 0
+          fi
+          echo "$error"
+
+          # GitHub rejects the whole review if one comment is on a line outside the diff. Only then
+          # is it certain that nothing was posted, so any other error is not retried.
+          [[ $error == *"HTTP 422"* ]] || exit 1
+          submit false
