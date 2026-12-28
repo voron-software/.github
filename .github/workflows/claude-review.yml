@@ -44,11 +44,16 @@ jobs:
         # A required workflow blocks merging when it fails; an API outage or an exhausted usage limit
         # must not block the org, so a failed review leaves the run green.
         continue-on-error: true
+        # Must stay below the job timeout: continue-on-error absorbs a step timeout, but hitting the
+        # job timeout would fail the required check and block merging.
+        timeout-minutes: 20
         uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         with:
           # From `claude setup-token`: reviews count against the owner's Claude subscription, because
-          # the org's API credit does not cover Claude Code.
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # the org's API credit does not cover Claude Code. It is an org secret used by a
+          # ruleset-run workflow in every private repo, so there is no per-repo environment for it
+          # to live in.
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }} # zizmor: ignore[secrets-outside-env]
           use_sticky_comment: true
           prompt: |
             REPO: ${{ github.repository }}
