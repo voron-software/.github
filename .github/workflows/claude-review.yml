@@ -1,0 +1,72 @@
+name: Claude Review
+
+# Required on every pull request in the org by an org ruleset ("Require workflows to pass"), so no
+# repository carries its own copy. The ruleset points at this file by path: moving or renaming it
+# needs the ruleset updated too.
+
+on:
+  # A ruleset ignores filters and runs this on opened, synchronize and reopened, so every push
+  # gets a fresh review.
+  pull_request:
+
+permissions: {}
+
+# A newer push supersedes the review of the previous head.
+concurrency:
+  group: claude-review-${{ github.repository }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: Review
+    # The token secret is visible to private repositories only, and forks get no secrets at all. Bots
+    # (Renovate) would use up the owner's subscription usage limits. Drafts are reviewed on their
+    # first push after being marked ready.
+    if: >-
+      github.event.repository.private &&
+      !github.event.pull_request.draft &&
+      github.event.pull_request.user.type != 'Bot' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: gcp-small
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write # The action exchanges an OIDC token for the Claude GitHub App token it posts with
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Claude review
+        # A required workflow blocks merging when it fails; an API outage or an exhausted usage limit
+        # must not block the org, so a failed review leaves the run green.
+        continue-on-error: true
+        # Must stay below the job timeout: continue-on-error absorbs a step timeout, but hitting the
+        # job timeout would fail the required check and block merging.
+        timeout-minutes: 20
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+        with:
+          # From `claude setup-token`: reviews count against the owner's Claude subscription, because
+          # the org's API credit does not cover Claude Code. It is an org secret used by a
+          # ruleset-run workflow in every private repo, so there is no per-repo environment for it
+          # to live in.
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }} # zizmor: ignore[secrets-outside-env]
+          use_sticky_comment: true
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+
+            Review this pull request for correctness: bugs, broken edge cases, security problems,
+            and violations of the repository's CLAUDE.md / AGENTS.md rules. Read surrounding code
+            as needed to confirm each finding. Report only findings you have verified; skip style
+            nits and anything a linter or formatter would catch.
+
+            Post each finding as an inline comment on the line it concerns. Finish with one short
+            summary comment; if there are no findings, say so in one line.
+          claude_args: |
+            --model claude-opus-5-6
+            --max-turns 40
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"
